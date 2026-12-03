@@ -10,7 +10,7 @@ from pathlib import Path
 
 import docx
 import openpyxl
-import pymupdf
+import pymupdf  # installed with pdf2docx; only used here to generate PDF fixtures
 import pytest
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -20,9 +20,9 @@ SCRIPT = (Path(__file__).parents[3] / "plugins" / "heistwright" / "skills" / "ex
 
 HEADERS = {
     "en": ["ID", "Original text", "Location", "ISTQB issues", "Rewritten requirement", "Testability",
-           "Testability reason"],
+           "Testability reason", "Clarifications"],
     "no": ["ID", "Opprinnelig tekst", "Plassering", "ISTQB-avvik", "Omskrevet krav", "Testbarhet",
-           "Begrunnelse for testbarhet"],
+           "Begrunnelse for testbarhet", "Avklaringer"],
 }
 
 
@@ -42,7 +42,7 @@ def write_xlsx(path: Path, rows: list[tuple[str, str, str]], lang: str = "en") -
     ws = wb.active
     ws.append(HEADERS[lang])
     for rid, text, loc in rows:
-        ws.append([rid, text, loc, "None", "x", "OK", ""])
+        ws.append([rid, text, loc, "None", "x", "OK", "", ""])
     wb.save(path)
     return path
 

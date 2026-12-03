@@ -1,29 +1,31 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pymupdf>=1.24", "python-docx>=1.2", "openpyxl>=3.1"]
+# dependencies = ["pdf2docx>=0.5.8", "python-docx>=1.2", "openpyxl>=3.1"]
 # ///
 """Annotate a copy of the source document with the sources cited in the requirements Excel file.
 
-    uv run annotate.py <source.pdf|source.docx> <requirements.xlsx>
+    uv run annotate.py <source.docx|source.pdf> <requirements.xlsx>
 
-Writes `<source name> - Annotated.<pdf|docx>` next to the Excel file, where every cited
-passage is highlighted and commented with its requirement ID, and links each Location cell
-in the Excel file to the requirement's first source. Quotes that cannot be found are
-reported, never guessed. Safe to run again: it always starts from the source document.
+Writes `<source name> - Annotated.docx` next to the Excel file, where every cited passage
+is highlighted and commented with its requirement ID, and links each Location cell in the
+Excel file to the requirement's first source. A PDF source is converted to Word first: the
+annotated copy is always a Word document. Quotes that cannot be found are reported, never
+guessed. Safe to run again: it always starts from the source document.
 """
 from __future__ import annotations
 
 import enum
+import logging
 import re
 import sys
+import tempfile
+import warnings
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
 
 import docx
 import openpyxl
-import pymupdf
 from docx.enum.text import WD_COLOR_INDEX
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -44,24 +46,8 @@ ANCHOR_LEN = 30  # chars matched at the start and at the end of a long quote as 
 ANCHOR_SLACK_RATIO = 1.5  # an anchored match may be this much longer than the quote,
 ANCHOR_SLACK_CHARS = 200  # plus this, for page headers/footers or bullets inside the passage
 
-# --- PDF layout (points)
-MARGIN_COLUMN_X_RATIO = 0.6  # blocks starting right of this share of the page width form a
-#                              margin column (e.g. review comments), read after the body text
-LABEL_EDGE = 4  # distance of a label from the page edge
-LABEL_MIN_MARGIN = 36  # free left margin needed for labels there; otherwise the wider side
-LABEL_MIN_WIDTH = 30
-LABEL_MAX_WIDTH = 52
-LABEL_HEIGHT_SINGLE = 10  # one line: the requirement ID
-LABEL_HEIGHT_MULTI = 17  # two lines: the ID and "k/n »"
-LABEL_GAP = 1  # vertical space between stacked labels
-LABEL_FONT_SIZES = (5.5, 5, 4.5, 4)  # tried in order until the label text fits
-JUMP_ABOVE = 40  # jumps land this far above a passage, so it isn't at the window's edge
-TOC_TITLE_MAX_LEN = 120  # long Location texts make the bookmarks panel unreadable
-
 # --- colours
-PDF_HIGHLIGHT = {"*": (1, 0.92, 0.23), "": (1, 0.92, 0.23), "-": (0.62, 0.85, 1)}  # yellow / light blue
 WORD_HIGHLIGHT = {"*": WD_COLOR_INDEX.YELLOW, "": WD_COLOR_INDEX.YELLOW, "-": WD_COLOR_INDEX.TURQUOISE}
-PDF_LABEL_BORDER, PDF_LABEL_FILL, PDF_LABEL_TEXT = (0.2, 0.4, 0.8), (0.93, 0.96, 1), (0.1, 0.2, 0.6)
 LINK_COLOR = "0563C1"  # Office's default hyperlink blue
 
 # --- Word
@@ -77,8 +63,8 @@ HEADERS = {
 }
 NORWEGIAN_LOCATION_HEADER = "plassering"
 LANG_WORDS = {
-    "en": {"also": "also", "qualifier": "qualifier", "root": "Requirements"},
-    "no": {"also": "også", "qualifier": "presisering", "root": "Krav"},
+    "en": {"also": "also", "qualifier": "qualifier"},
+    "no": {"also": "også", "qualifier": "presisering"},
 }
 PAGE_RE = re.compile(r"\b(?:page|side)\s+(\d+)(?:\s*[-–]\s*(\d+))?", re.I)
 ELLIPSIS_RE = re.compile(r"\[\.\.\.\]|\.\.\.|…")
@@ -105,11 +91,6 @@ class Status(enum.Enum):
 
 
 @dataclass(frozen=True)
-class PdfSpan:
-    words: tuple[tuple[int, int], ...]  # (page index, word index), sorted
-
-
-@dataclass(frozen=True)
 class WordSpan:
     start: int  # offsets in the normalised document text; end is exclusive
     end: int
@@ -120,16 +101,13 @@ class Match:
     """Result of locating a source: where it is, or why it isn't."""
     status: Status
     note: str = ""
-    span: PdfSpan | WordSpan | None = None
+    span: WordSpan | None = None
 
 
 @dataclass
 class Placed:
     """Result of annotating a source: where links to it point."""
-    link: str  # Excel sub-address: "page=N" (PDF) or a bookmark name (Word)
-    jump_page: int = 0  # PDF only: target of jump links
-    jump_y: float = 0.0
-    label_box: pymupdf.Rect | None = None  # PDF only: the clickable margin label
+    link: str  # bookmark name, used as the Excel link's sub-address
 
 
 @dataclass(eq=False)
@@ -168,7 +146,7 @@ class Requirement:
         return [s for s in self.sources if s.found]
 
     def next_found(self, src: Source) -> Source | None:
-        """The source a jump link from src leads to, cycling; None with fewer than two."""
+        """The source the marker link of src leads to, cycling; None with fewer than two."""
         found = self.found_sources()
         if len(found) < 2:
             return None
@@ -365,181 +343,24 @@ def bookmark_name(rid: str, k: int) -> str:
 
 # ================================================================= annotators
 
-class Annotator(Protocol):
-    def locate(self, sources: list[Source]) -> None:
-        """Set .match on every source that has none yet."""
-
-    def annotate(self, reqs: list[Requirement], words: dict[str, str], out: Path) -> None:
-        """Mark every found source, set its .placed, and save the annotated copy to out."""
-
-
-# ----------------------------------------------------------------- PDF
-
-class PdfAnnotator:
-    def __init__(self, path: Path):
-        self.doc = pymupdf.open(path)
-        self.words = [page.get_text("words") for page in self.doc]
-        if not any(self.words):
-            raise AnnotateError("The PDF has no text layer (scanned?). Run OCR on it first.")
-        self._streams: dict[tuple, tuple[str, list[tuple[int, int]]]] = {}
-        self._labels: dict[int, list[tuple[float, float]]] = {}  # used label y-ranges per page
-
-    # --- locating
-
-    def _stream(self, pages: tuple[int, ...], column_order: bool) -> tuple[str, list[tuple[int, int]]]:
-        """Normalised text of the pages with a (page, word index) per character.
-
-        column_order puts the body text of all pages first and text in a right-hand margin
-        column after it, so passages crossing a page break stay together.
-        """
-        key = (pages, column_order)
-        if key not in self._streams:
-            items = []
-            for pg in pages:
-                limit = self.doc[pg].rect.width * MARGIN_COLUMN_X_RATIO
-                block_x: dict[int, float] = {}
-                for w in self.words[pg]:
-                    block_x[w[5]] = min(block_x.get(w[5], w[0]), w[0])
-                for wi, w in enumerate(self.words[pg]):
-                    order = (block_x[w[5]] > limit, pg, w[5], w[6], w[7]) if column_order else (pg,)
-                    items.append((order, pg, wi, w[4]))
-            if column_order:
-                items.sort(key=lambda item: item[0])
-            chars, refs = [], []
-            for _, pg, wi, text in items:
-                for c in text:
-                    for nc in norm(c):
-                        chars.append(nc)
-                        refs.append((pg, wi))
-            self._streams[key] = ("".join(chars), refs)
-        return self._streams[key]
-
-    def _locate(self, src: Source) -> Match:
-        hint = [p for p in src.page_hint() if 0 <= p < len(self.doc)]
-        near = tuple(sorted({q for p in hint for q in (p - 1, p, p + 1) if 0 <= q < len(self.doc)}))
-        ranges = [r for r in (near, tuple(range(len(self.doc)))) if r]
-        best: tuple[list[tuple[int, int]], list, Status] | None = None
-        for pages in ranges:
-            for column_order in (False, True):
-                text, refs = self._stream(pages, column_order)
-                result = search(text, src.quote)
-                if result is Status.TOO_SHORT:
-                    return Match(Status.TOO_SHORT)
-                if isinstance(result, Status):
-                    continue
-                spans, status = result
-                if status is Status.FOUND:  # an exact match beats any approximate one
-                    return self._match(spans, refs, status, hint)
-                best = best or (spans, refs, status)
-        if best:
-            return self._match(*best, hint)
-        return Match(Status.NOT_FOUND)
-
-    def _match(self, spans, refs, status: Status, hint: list[int]) -> Match:
-        chosen = next((s for s in spans if refs[s[0]][0] in hint), spans[0])
-        words = tuple(sorted({refs[i] for i in range(*chosen)}))
-        starts = {refs[s[0]] for s in spans}
-        if len(starts) > 1:
-            return Match(Status.AMBIGUOUS, f"{len(starts)} matches, used page {words[0][0] + 1}", PdfSpan(words))
-        return Match(status, span=PdfSpan(words))
-
-    def locate(self, sources: list[Source]) -> None:
-        for src in sources:
-            if src.match is None:
-                src.match = self._locate(src)
-
-    # --- annotating
-
-    def _line_rects(self, span: PdfSpan) -> dict[int, list[pymupdf.Rect]]:
-        """One rectangle per (page, block, line) of the matched words, grouped by page."""
-        lines: dict[tuple[int, int, int], pymupdf.Rect] = {}
-        for pg, wi in span.words:
-            w = self.words[pg][wi]
-            key, rect = (pg, w[5], w[6]), pymupdf.Rect(w[:4])
-            lines[key] = lines[key] | rect if key in lines else rect
-        by_page: dict[int, list[pymupdf.Rect]] = {}
-        for (pg, _, _), rect in lines.items():
-            by_page.setdefault(pg, []).append(rect)
-        return by_page
-
-    def _label_box(self, pg: int, y: float, height: float) -> pymupdf.Rect:
-        """A free spot for a label at height y in the wider margin, below earlier labels."""
-        width = self.doc[pg].rect.width
-        left = min((w[0] for w in self.words[pg]), default=width / 2)
-        right = width - max((w[2] for w in self.words[pg]), default=width / 2)
-        used = self._labels.setdefault(pg, [])
-        for top, bottom in sorted(used):
-            if y < bottom + LABEL_GAP and y + height > top - LABEL_GAP:
-                y = bottom + LABEL_GAP
-        used.append((y, y + height))
-        if left >= LABEL_MIN_MARGIN or left >= right:
-            w = max(min(LABEL_MAX_WIDTH, left - 2 * LABEL_EDGE), LABEL_MIN_WIDTH)
-            return pymupdf.Rect(LABEL_EDGE, y, LABEL_EDGE + w, y + height)
-        w = max(min(LABEL_MAX_WIDTH, right - 2 * LABEL_EDGE), LABEL_MIN_WIDTH)
-        return pymupdf.Rect(width - LABEL_EDGE - w, y, width - LABEL_EDGE, y + height)
-
-    def _mark(self, src: Source, req: Requirement, words: dict[str, str]) -> None:
-        rects = self._line_rects(src.match.span)
-        text = comment_text(src, req, words)
-        for pg, page_rects in rects.items():
-            page = self.doc[pg]  # keep a reference: annotations die with their page object
-            annot = page.add_highlight_annot(page_rects)
-            annot.set_colors(stroke=PDF_HIGHLIGHT[src.marker])
-            annot.set_info(title=AUTHOR, content=text)
-            annot.update()
-        pg = min(rects)
-        top = min(r.y0 for r in rects[pg])
-        multi = len(req.found_sources()) > 1
-        box = self._label_box(pg, top - 1, LABEL_HEIGHT_MULTI if multi else LABEL_HEIGHT_SINGLE)
-        page = self.doc[pg]
-        page.draw_rect(box, color=PDF_LABEL_BORDER, fill=PDF_LABEL_FILL, width=0.5)
-        label = f"{req.rid}\n{src.k}/{src.n} »" if multi else req.rid
-        for size in LABEL_FONT_SIZES:
-            if page.insert_textbox(box + (2, 0.5, -1, 0), label, fontsize=size, color=PDF_LABEL_TEXT) >= 0:
-                break
-        src.placed = Placed(link=f"page={pg + 1}", jump_page=pg, jump_y=top, label_box=box)
-
-    def _dest(self, placed: Placed, collapse: bool = True) -> dict:
-        return {"kind": pymupdf.LINK_GOTO, "page": placed.jump_page,
-                "to": pymupdf.Point(0, max(placed.jump_y - JUMP_ABOVE, 0)), "collapse": collapse}
-
-    def annotate(self, reqs: list[Requirement], words: dict[str, str], out: Path) -> None:
-        for req in reqs:
-            for src in req.found_sources():
-                self._mark(src, req, words)
-        toc: list[list] = []
-        for req in reqs:
-            found = req.found_sources()
-            if not found:
-                continue
-            toc.append([2, req.rid, found[0].placed.jump_page + 1, self._dest(found[0].placed)])
-            for src in found:
-                if len(found) > 1:
-                    title = f"{src.k}/{src.n} {src.location}"[:TOC_TITLE_MAX_LEN]
-                    toc.append([3, title, src.placed.jump_page + 1, self._dest(src.placed)])
-                nxt = req.next_found(src)
-                if nxt:
-                    link = {"kind": pymupdf.LINK_GOTO, "from": src.placed.label_box, "zoom": 0,
-                            "page": nxt.placed.jump_page, "to": self._dest(nxt.placed)["to"]}
-                    self.doc[src.placed.jump_page].insert_link(link)
-        if toc:
-            root = [1, words["root"], 1, {"kind": pymupdf.LINK_GOTO, "page": 0, "to": pymupdf.Point(0, 0),
-                                          "collapse": False}]
-            self.doc.set_toc([root] + toc + self.doc.get_toc(simple=False))
-            self.doc.xref_set_key(self.doc.pdf_catalog(), "PageMode", "/UseOutlines")
-        self.doc.save(out, garbage=3, deflate=True)
-
-
 # ----------------------------------------------------------------- Word
 
 class WordAnnotator:
     """Works on the document XML: Word stores a sentence as several runs (pieces of text
     with one formatting), so a quote is found in the joined text and its runs are split
-    where the quote starts and ends."""
+    where the quote starts and ends.
 
-    def __init__(self, path: Path):
+    pdf_pages: the page count of the PDF the document was converted from. The sections
+    of the converted document that start on a new page match the PDF's pages, so the pages
+    are known again and the page stated in a Location decides between passages that occur
+    more than once. 0 for a Word source,
+    whose pages are only known when Word lays it out.
+    """
+
+    def __init__(self, path: Path, pdf_pages: int = 0):
         self.doc = docx.Document(path)
         self.body = self.doc.element.body
+        self.page_of = self._pages_by_section(pdf_pages)  # paragraph -> 0-based page
         self.marker_anchors: set[str] = set()  # anchors of our marker links, kept out of the text
         ids = [int(b.get(qn("w:id"))) for b in self.body.iter(qn("w:bookmarkStart"))
                if b.get(qn("w:id"), "").isdigit()]
@@ -586,6 +407,40 @@ class WordAnnotator:
             runs.extend(r for r in p.iter(qn("w:r")) if self._para(r.getparent()) is p and not self._hidden(r, p))
         return runs
 
+    def _pages_by_section(self, pdf_pages: int) -> dict:
+        """0-based page of every paragraph, or {} when the pages don't add up.
+
+        A paragraph's sectPr ends a section, and its type says how that section starts:
+        on a new page (the default) or, for a change of column layout, on the same page.
+        """
+        if not pdf_pages:
+            return {}
+        section_of, starts_page, section = {}, [], 0
+        for p in self.body.iter(qn("w:p")):
+            section_of[p] = section
+            ppr = p.find(qn("w:pPr"))
+            sect = ppr.find(qn("w:sectPr")) if ppr is not None else None
+            if sect is not None:
+                starts_page.append(self._starts_page(sect))
+                section += 1
+        last = self.body.find(qn("w:sectPr"))
+        starts_page.append(last is None or self._starts_page(last))
+        page_of_section, page = [], -1
+        for i, new_page in enumerate(starts_page):
+            page += 1 if new_page or i == 0 else 0
+            page_of_section.append(page)
+        if page + 1 != pdf_pages:
+            print(f"Note: the Word copy has {page + 1} pages for {pdf_pages} PDF pages, so the "
+                  "page in Location cannot be used to choose between repeated passages.",
+                  file=sys.stderr)
+            return {}
+        return {p: page_of_section[i] for p, i in section_of.items()}
+
+    @staticmethod
+    def _starts_page(sect) -> bool:
+        t = sect.find(qn("w:type"))
+        return t is None or t.get(qn("w:val")) not in ("continuous", "nextColumn")
+
     def _stream(self) -> tuple[str, list[tuple[object, int]], list]:
         """Normalised text, a (run, offset in run) per character, and the runs in order."""
         runs = self._runs()
@@ -597,20 +452,51 @@ class WordAnnotator:
                     refs.append((r, i))
         return "".join(chars), refs, runs
 
+    def has_text(self) -> bool:
+        return bool(self._stream()[0])
+
     def locate(self, sources: list[Source]) -> None:
-        text, _, _ = self._stream()
+        text, refs, _ = self._stream()
+        pages = [self.page_of.get(self._para(r)) for r, _ in refs] if self.page_of else []
         for src in sources:
-            if src.match is not None:
-                continue
-            result = search(text, src.quote)
+            if src.match is None:
+                src.match = self._locate(src, text, pages)
+
+    @staticmethod
+    def _page_range(pages: list[int], wanted: set[int]) -> tuple[int, int] | None:
+        """(start, end) of the text on the wanted pages, which lie next to each other."""
+        idx = [i for i, pg in enumerate(pages) if pg in wanted]
+        return (idx[0], idx[-1] + 1) if idx else None
+
+    def _locate(self, src: Source, text: str, pages: list[int]) -> Match:
+        """Search the stated page and its neighbours first, then the whole document."""
+        hint = src.page_hint() if pages else []
+        ranges = []
+        if hint:
+            near = {q for p in hint for q in (p - 1, p, p + 1)}
+            ranges.append(self._page_range(pages, near))
+        ranges.append((0, len(text)))
+        best = None
+        for rng in filter(None, ranges):
+            result = search(text[rng[0]:rng[1]], src.quote)
+            if result is Status.TOO_SHORT:
+                return Match(Status.TOO_SHORT)
             if isinstance(result, Status):
-                src.match = Match(result)
                 continue
             spans, status = result
-            note = ""
-            if len(spans) > 1:
-                status, note = Status.AMBIGUOUS, f"{len(spans)} matches, used the first"
-            src.match = Match(status, note, WordSpan(*spans[0]))
+            spans = [(a + rng[0], b + rng[0]) for a, b in spans]
+            if status is Status.FOUND:  # an exact match beats any approximate one
+                return self._match(spans, status, hint, pages)
+            best = best or (spans, status)
+        return self._match(*best, hint, pages) if best else Match(Status.NOT_FOUND)
+
+    @staticmethod
+    def _match(spans, status: Status, hint: list[int], pages: list[int]) -> Match:
+        chosen = next((s for s in spans if pages and pages[s[0]] in hint), spans[0])
+        if len(spans) == 1:
+            return Match(status, span=WordSpan(*chosen))
+        where = f"page {pages[chosen[0]] + 1}" if pages else "the first"
+        return Match(Status.AMBIGUOUS, f"{len(spans)} matches, used {where}", WordSpan(*chosen))
 
     # --- editing
 
@@ -727,20 +613,48 @@ class WordAnnotator:
 
 # ================================================================= running
 
+def pdf_to_docx(pdf: Path, out: Path) -> int:
+    """Convert pdf to a Word document at out, for annotation; returns the PDF's page count."""
+    with warnings.catch_warnings():  # pdf2docx still imports PyMuPDF by its deprecated name
+        warnings.simplefilter("ignore", FutureWarning)
+        from pdf2docx import Converter  # here, not at the top: it is slow to import
+    logging.getLogger().setLevel(logging.WARNING)  # pdf2docx logs every page at INFO level
+    try:
+        cv = Converter(str(pdf))
+        try:
+            page_count = cv.fitz_doc.page_count
+            cv.convert(str(out))
+        finally:
+            cv.close()
+    except Exception as e:
+        raise AnnotateError(f"Could not convert {pdf.name} to Word: {e}") from None
+    return page_count
+
+
 def annotate_files(source: Path, xlsx: Path) -> tuple[Path, list[Requirement]]:
-    """Annotate source with the sources in xlsx and link xlsx to it; returns the output path."""
+    """Annotate a Word copy of source with the sources in xlsx and link xlsx to it.
+
+    Returns the path of the annotated document, always `<source name> - Annotated.docx`.
+    """
     kind = source.suffix.lower()
-    annotators = {".pdf": PdfAnnotator, ".docx": WordAnnotator}
-    if kind not in annotators:
-        raise AnnotateError(f"Unsupported source format {kind!r}: use .pdf or .docx "
+    if kind not in (".docx", ".pdf"):
+        raise AnnotateError(f"Unsupported source format {kind!r}: use .docx or .pdf "
                             "(save .doc files as .docx first).")
-    out = xlsx.parent / f"{source.stem} - Annotated{kind}"
+    out = xlsx.parent / f"{source.stem} - Annotated.docx"
     wb = openpyxl.load_workbook(xlsx)
     ws = wb.active
     cols, lang, reqs = read_requirements(ws)
-    annotator: Annotator = annotators[kind](source)
-    annotator.locate([s for req in reqs for s in req.sources])
-    annotator.annotate(reqs, LANG_WORDS[lang], out)
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_pages = 0
+        if kind == ".pdf":
+            converted = Path(tmp) / f"{source.stem}.docx"
+            pdf_pages = pdf_to_docx(source, converted)
+            source = converted
+        annotator = WordAnnotator(source, pdf_pages)
+        if kind == ".pdf" and not annotator.has_text():
+            raise AnnotateError("The PDF has no text layer (scanned?). Run OCR on it first.")
+        annotator.locate([s for req in reqs for s in req.sources])
+        annotator.annotate(reqs, LANG_WORDS[lang], out)
     write_links(ws, cols["loc"], reqs, out.name)
     try:
         wb.save(xlsx)
