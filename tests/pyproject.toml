@@ -8,7 +8,7 @@ requires-python = ">=3.11"
 # test_dependencies.py fails when they drift apart.
 dependencies = [
     "pytest>=8",
-    "pymupdf>=1.24",
+    "pdf2docx>=0.5.8",
     "python-docx>=1.2",
     "openpyxl>=3.1",
 ]

@@ -15,6 +15,7 @@ Headers are written in the output language, see [Language](#language).
 | Rewritten requirement | One clear, testable sentence; unknown values written as `[TBD]` |
 | Testability | `OK`, `MANAGEABLE` or `BLOCKING` |
 | Testability reason | What is missing; empty for `OK` |
+| Clarifications | Left empty. The user records clarifications made with the client (or others) here |
 
 ## Sources
 
@@ -51,6 +52,7 @@ Write everything in the output language the user chose (English or Norwegian), e
 | Rewritten requirement | Omskrevet krav |
 | Testability | Testbarhet |
 | Testability reason | Begrunnelse for testbarhet |
+| Clarifications | Avklaringer |
 | OK | OK |
 | MANAGEABLE | HÅNDTERBAR |
 | BLOCKING | BLOKKERENDE |
@@ -81,6 +83,7 @@ The rows below only illustrate the format. Their content is invented; do not cop
 | Rewritten requirement | The system shall return search results within 2 seconds for 95% of search requests under [TBD] concurrent users. |
 | Testability | MANAGEABLE |
 | Testability reason | The limit is testable, but the load under which it applies is not stated. |
+| Clarifications | (empty) |
 
 ### Example 2: same obligation stated in a paragraph and a table
 
@@ -93,6 +96,7 @@ The rows below only illustrate the format. Their content is invented; do not cop
 | Rewritten requirement | A new user shall confirm their email address before they can log in for the first time. |
 | Testability | OK |
 | Testability reason | (empty) |
+| Clarifications | (empty) |
 
 ### Example 3: single source, no issues
 
@@ -105,4 +109,5 @@ The rows below only illustrate the format. Their content is invented; do not cop
 | Rewritten requirement | A registered user shall be able to reset their password through a link sent to their registered email address. |
 | Testability | OK |
 | Testability reason | (empty) |
+| Clarifications | (empty) |
 
